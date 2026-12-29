@@ -2,13 +2,15 @@
 
 InferForge runs llama.cpp's `llama-bench` at a series of GPU-layer offload settings (`-ngl`, "NGL" below) and reports the lowest one that comes within a chosen fraction of the best generation speed it measured. It is a single Python module with no runtime dependencies, and it writes a JSON report detailed enough to check the result or repeat the sweep.
 
-> **Validation status:** the current version has not been run on a real GPU, including the maintainer's NVIDIA T1200. Its automated tests use simulated `llama-bench` output, and sweeps with a real `llama-bench` have only run on a CPU. [Validation status](#validation-status) has the details.
+> **Validation status:** one full sweep has been run on a real GPU, an NVIDIA T1200 with the CUDA backend; see [Hardware validation](#hardware-validation). Other GPUs and backends, and running out of GPU memory, have not been tested. The automated tests use simulated `llama-bench` output. [Validation status](#validation-status) has the details.
 
 ## Why measure it
 
 When a model does not fit comfortably in GPU memory, llama.cpp can keep some layers on the CPU, and `-ngl` sets how many go to the GPU. Each additional layer uses more GPU memory. What it gives back in speed depends on the model, the quantization, the hardware and the llama.cpp build.
 
-That return is also hard to estimate from a few points. Generation time per token is roughly the sum of the time spent in each layer, so moving layers to a faster device can shorten it by a steady amount while tokens per second rises slowly at first and steeply near the end. In the [historical sweep](#example-results) below, going from NGL 5 to 10 added 5 tok/s and going from 25 to 30 added 43. A sweep that stopped at 10 would have missed most of the gain.
+That return is also hard to estimate from a few points. Generation time per token is roughly the sum of the time spent in each layer, so moving layers to a faster device can shorten it by a steady amount while tokens per second rises slowly at first and steeply near the end. In the [historical sweep](#historical-results) below, going from NGL 5 to 10 added 5 tok/s and going from 25 to 30 added 43. A sweep that stopped at 10 would have missed most of the gain.
+
+More layers are not always faster either. In the [December 2026 sweep](#hardware-validation) on the same GPU model, generation peaked at NGL 25 and was about 14% slower at 30 and above.
 
 `llama-bench` already does the measuring, and it accepts several `-ngl` values in one call. InferForge adds what surrounds the measurement:
 
@@ -204,9 +206,62 @@ Reports from before `schema_version` was introduced come in two forms. The earli
 
 Reports contain local file paths and hardware names, so look through them before sharing. The default `results/` directory is ignored by Git in this repository.
 
-## Example results
+## Hardware validation
 
-**These are historical figures, not validation of the current version.** The maintainer recorded them in September 2026 with an earlier version of InferForge that used the same `llama-bench` options. They have not been reproduced since, and the raw reports are not in this repository. The numbers are as recorded; the text layout is that of the current version.
+On December 29, 2026, the maintainer ran a complete sweep on a laptop with an NVIDIA T1200. It is one validation case: it shows InferForge completing a sweep with a CUDA build of `llama-bench` on this machine. It does not predict the speed or the best NGL of any other system.
+
+| | |
+| --- | --- |
+| CPU | Intel Core i7-11850H |
+| GPU | NVIDIA T1200 Laptop GPU, 4 GB VRAM |
+| Operating system | Debian GNU/Linux 13.8 |
+| NVIDIA driver | 550.163.01 |
+| CUDA | 12.4, architecture `sm_75` |
+| llama.cpp commit | `7bbd213` |
+| Model | `ggml-org/Qwen3-1.7B-GGUF:Q4_K_M`, 1,276,487,680 bytes |
+| Workload | 512 prompt tokens, 128 generated tokens, 3 repeats |
+| Sweep | NGL 0 to 40 in steps of 5, threshold 99% |
+
+That makes 54 measurements: 9 settings, 2 tests (PP and TG) and 3 repeats of each. All nine settings were measured, and the report contains no failure and no warnings.
+
+| Requested NGL | PP tok/s | TG tok/s | TG speedup |
+| ---: | ---: | ---: | ---: |
+| 0 | 380.77 | 26.19 | 1.00x |
+| 5 | 393.38 | 36.12 | 1.38x |
+| 10 | 407.15 | 42.25 | 1.61x |
+| 15 | 420.76 | 50.10 | 1.91x |
+| 20 | 434.92 | 59.13 | 2.26x |
+| **25** | **450.34** | **63.94** | **2.44x** |
+| 30 | 464.67 | 54.69 | 2.09x |
+| 35 | 464.58 | 55.04 | 2.10x |
+| 40 | 464.81 | 54.93 | 2.10x |
+
+- **PP** is the speed of reading the 512-token prompt in batches. It rose steadily to 465 tok/s at NGL 30 and then stayed level. It gained 22% over the whole sweep and does not affect the recommendation.
+- **TG** is the speed of producing 128 tokens one at a time. It rose to 63.94 tok/s at NGL 25, then fell to about 55 tok/s from 30 onwards. Speedup is TG relative to NGL 0.
+
+### Why NGL 25 was recommended
+
+The highest TG average was 63.936267 tok/s, so a setting needed at least 99% of that, about 63.30 tok/s, to qualify. NGL 25 is the lowest tested value that does. Here it is also the only one, and the fastest, which is why it stands at 100% of the maximum:
+
+| NGL 25 | Average | Standard deviation |
+| --- | ---: | ---: |
+| PP tok/s | 450.343661 | 1.213383 |
+| TG tok/s | 63.936267 | 0.377936 |
+
+Its TG speedup over NGL 0 was 2.440987924x. The values between the steps were not tested, so a setting such as 23 or 27 could be better. [`--layers`](#selected-layers) can check them.
+
+### What this sweep does not show
+
+- **How many layers were on the GPU.** The table lists the NGL that was requested. `llama-bench` repeats that number in its output, and InferForge checks only that the two match. The actual placement of the layers was not verified. In particular, 30, 35 and 40 exceed the 28 layers of Qwen3-1.7B plus its output layer, so they cannot each mean a different number of offloaded layers.
+- **CPU-only speed.** NGL 0 is the baseline, but a CUDA build may still use the GPU for large batches at that setting; see the [explanation below](#historical-results).
+- **Why TG fell above NGL 25.** Settings run in ascending order, so this sweep cannot separate the effect of NGL from a change in the machine during the run, such as temperature or power limits. The small deviation at NGL 25 describes only its three consecutive repeats.
+- **That the numbers will repeat.** The historical sweep below used the same GPU model, CPU model and quantization with another llama.cpp build. It measured 17 tok/s instead of 26 at NGL 0, 118 instead of 55 from NGL 30, and led to a different recommendation. The cause is not known.
+
+The report is `ngl-sweep-20261229T195011Z.json`, with schema version 2. Like all reports, it is not in this repository.
+
+## Historical results
+
+**These are historical figures, not validation of the current version.** The maintainer recorded them in September 2026 with an earlier version of InferForge that used the same `llama-bench` options. The [December 2026 sweep](#hardware-validation) did not reproduce them, and the raw reports are not in this repository. The numbers are as recorded; the text layout is that of the current version.
 
 - **Model:** Qwen3-1.7B, `Q4_K_M`
 - **GPU:** NVIDIA T1200 Laptop GPU, 4 GB, CUDA backend
@@ -254,10 +309,12 @@ The measurements show TG levelling off somewhere above NGL 25 and no later than 
 | --- | --- |
 | Arguments, parsing, recommendation, warnings, reports | Yes, by automated tests with simulated `llama-bench` output |
 | Installation from a clean clone | Yes, on Linux with Python 3.10 to 3.15 |
-| Sweep with a real `llama-bench` | Only on a CPU, with a tiny random-weight model: CPU builds of the llama.cpp source bundled in llama-cpp-python 0.3.4 and 0.3.38, and a Vulkan build of the latter on Mesa's software device |
-| Sweep on a GPU, with any backend | **No** |
+| Sweep with a real `llama-bench` on a CPU | Yes, with a tiny random-weight model: CPU builds of the llama.cpp source bundled in llama-cpp-python 0.3.4 and 0.3.38, and a Vulkan build of the latter on Mesa's software device |
+| Sweep on a GPU | One complete sweep: [NVIDIA T1200 with CUDA](#hardware-validation), llama.cpp commit `7bbd213` |
+| Other GPUs and GPU backends | **No** |
+| Number of layers actually offloaded | **No**, only that `llama-bench` reports the requested NGL |
 | Running out of GPU memory during a sweep | **No** |
-| Downloading a model from Hugging Face | **No** |
+| Downloading a model from Hugging Face | **Not confirmed.** The GPU sweep used a Hugging Face model, but whether it was downloaded during the run was not recorded |
 
 InferForge has no GPU-specific code of its own. Whether a GPU is used, and how it behaves, depends on your llama.cpp build, driver and hardware.
 
@@ -269,7 +326,7 @@ InferForge has no GPU-specific code of its own. Whether a GPU is used, and how i
 
 ### Variation between runs
 
-Throughput shifts with temperature, power limits and background load. Two T1200 sweeps in this repository's history recorded 16.18 and 17.37 tok/s at NGL 0, a difference of about 7%, while the default threshold margin is 1%. Settings also run in ascending order, so a machine that heats up during the sweep can put the later ones at a disadvantage. Repeat the sweep before acting on a small difference.
+Throughput shifts with temperature, power limits and background load. Two T1200 sweeps in this repository's history recorded 16.18 and 17.37 tok/s at NGL 0, a difference of about 7%, while the default threshold margin is 1%. The [December 2026 sweep](#hardware-validation), with another llama.cpp build, differed far more. Settings also run in ascending order, so a machine that heats up during the sweep can put the later ones at a disadvantage. Repeat the sweep before acting on a small difference.
 
 ### llama.cpp compatibility
 
