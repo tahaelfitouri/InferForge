@@ -41,6 +41,16 @@ class BenchmarkError(Exception):
     """A benchmark did not produce a usable measurement."""
 
 
+def expand_path(value: str) -> Path:
+    """
+    Expand a leading ~, which the shell leaves alone in --option=~/path.
+
+    Unlike Path.expanduser(), this does not raise for an unknown user.
+    """
+
+    return Path(os.path.expanduser(value))
+
+
 def resolve_benchmark_path(explicit: str | None = None) -> Path:
     """
     Locate llama-bench: --benchmark-path, then $LLAMA_BENCH_PATH, then PATH.
@@ -67,7 +77,7 @@ def resolve_benchmark_path(explicit: str | None = None) -> Path:
 
         return Path(found).absolute()
 
-    path = Path(value).expanduser().absolute()
+    path = expand_path(value).absolute()
 
     if not path.exists():
         raise ConfigError(f"{source}: no such file: {path}")
@@ -94,7 +104,7 @@ def model_arguments(model: str) -> list[str]:
         # llama-bench would treat this as a list of several models.
         raise ConfigError(f"--model cannot contain a comma: {model}")
 
-    path = Path(model).expanduser()
+    path = expand_path(model)
 
     if path.is_file():
         return ["-m", str(path)]
@@ -444,12 +454,19 @@ def save_report(report: dict, output_dir: Path) -> Path:
 
     while True:
         try:
-            with path.open("x", encoding="utf-8") as file:
-                file.write(content)
-            return path
+            path.touch(exist_ok=False)
+            break
         except FileExistsError:
             attempt += 1
             path = output_dir / f"{stem}-{attempt}.json"
+
+    try:
+        path.write_text(content, encoding="utf-8")
+    except OSError:
+        path.unlink()  # A truncated report would look like a complete one.
+        raise
+
+    return path
 
 
 def prepare_output_dir(output_dir: Path) -> None:
@@ -599,7 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
-        type=Path,
+        type=expand_path,
         default=DEFAULT_OUTPUT_DIR,
         help="directory for JSON reports (default: ./%(default)s)",
     )
@@ -648,7 +665,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.dry_run:
             prepare_output_dir(args.output_dir)
-    except ConfigError as exc:
+    except (ConfigError, OSError) as exc:
+        # Before Python 3.14, Path.exists() and Path.is_file() raise OSError
+        # when a path cannot be checked, for example without permission.
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -673,14 +692,6 @@ def main(argv: list[str] | None = None) -> int:
     recommended = find_recommended_result(sweep["results"], args.threshold)
     warnings = collect_warnings(sweep, recommended, args.threshold, args.repeats)
 
-    print_summary(sweep["results"])
-    print_recommended_result(recommended)
-
-    if warnings:
-        print()
-        for warning in warnings:
-            print(f"warning: {warning}", flush=True)
-
     report = build_report(
         sweep,
         recommended,
@@ -691,10 +702,24 @@ def main(argv: list[str] | None = None) -> int:
         repeats=args.repeats,
     )
 
+    # Save before printing, so that a closed pipe cannot lose the results.
+    save_error = None
+
     try:
         output_path = save_report(report, args.output_dir)
     except OSError as exc:
-        print(f"error: could not save results: {exc}", file=sys.stderr)
+        save_error = exc
+
+    print_summary(sweep["results"])
+    print_recommended_result(recommended)
+
+    if warnings:
+        print()
+        for warning in warnings:
+            print(f"warning: {warning}", flush=True)
+
+    if save_error:
+        print(f"error: could not save results: {save_error}", file=sys.stderr)
         return EXIT_FAILURE
 
     print(f"\nSaved results to {output_path}")

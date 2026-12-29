@@ -6,6 +6,7 @@ replace subprocess.run, except for one that starts a stand-in script.
 import json
 import math
 import re
+import resource
 import subprocess
 from types import SimpleNamespace
 
@@ -184,6 +185,18 @@ def test_directory_and_non_executable_are_rejected(tmp_path):
     plain.chmod(0o644)
     with pytest.raises(runner.ConfigError, match="not executable"):
         runner.resolve_benchmark_path(str(plain))
+
+
+@pytest.mark.parametrize("option", ["--benchmark-path", "--model"])
+@pytest.mark.parametrize(
+    "path",
+    ["~no-such-user/a.gguf", pytest.param("a" * 300 + ".gguf", id="long-name")],
+)
+def test_path_that_cannot_be_checked(bench, fake_run, capsys, option, path):
+    """pathlib raises for an unknown user and, before 3.14, for a long name."""
+    assert run_main(bench, option, path) == runner.EXIT_USAGE
+    assert capsys.readouterr().err.startswith("error: ")
+    assert fake_run.calls == []
 
 
 def test_missing_executable_exits_before_running(tmp_path, fake_run, capsys):
@@ -478,6 +491,25 @@ def test_reports_are_never_overwritten(tmp_path):
     assert [json.loads(p.read_text()) for p in paths] == reports
 
 
+def test_failed_write_leaves_no_truncated_report(tmp_path):
+    """A file size limit makes the write fail part-way, as a full disk would."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10, hard))
+    try:
+        with pytest.raises(OSError):
+            runner.save_report({"timestamp_utc": "20260101T000000Z"}, tmp_path)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_output_dir_expands_home(bench, fake_run, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fake_run.outcomes[0] = 10.0
+    run_main(bench, "--layers", "0", "--output-dir=~/reports")
+    assert len(saved_reports(tmp_path / "home" / "reports")) == 1
+
+
 def test_unusable_output_dir_fails_before_the_sweep(bench, fake_run, tmp_path):
     (tmp_path / "file").write_text("")
     assert run_main(bench, "--output-dir", "file") == runner.EXIT_USAGE
@@ -495,3 +527,15 @@ def test_save_failure_is_reported(bench, fake_run, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "NGL sweep summary" in captured.out
     assert "No space left" in captured.err
+
+
+def test_report_is_saved_before_printing(bench, fake_run, tmp_path, monkeypatch):
+    fake_run.outcomes[0] = 10.0
+
+    def closed_pipe(*args):
+        raise BrokenPipeError
+
+    monkeypatch.setattr(runner, "print_summary", closed_pipe)
+    with pytest.raises(BrokenPipeError):
+        run_main(bench, "--layers", "0")
+    assert len(saved_reports(tmp_path / "results")) == 1
