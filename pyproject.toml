@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inferforge"
 version = "0.1.0"
-description = "Benchmark llama.cpp GPU-layer offload settings and recommend an efficient one"
+description = "Benchmark llama.cpp GPU-layer offload settings and recommend an efficient configuration"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
