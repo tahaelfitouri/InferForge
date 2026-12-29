@@ -2,9 +2,23 @@
 
 InferForge is a small command-line tool that benchmarks a model with llama.cpp's `llama-bench` at several GPU-layer offload settings (`-ngl`, "NGL") and recommends the lowest tested setting that is close to the fastest one observed.
 
+## Status: experimental, not validated on a GPU
+
+This version has **not been run on a real GPU**, including the maintainer's NVIDIA T1200. GPU behavior depends on your llama.cpp build and hardware, so treat any recommendation as a starting point and check it in your own application.
+
+| Area | Status for this version |
+| --- | --- |
+| Argument handling, output parsing, recommendation rule, reports | Covered by automated tests with simulated `llama-bench` output |
+| Installation from a clean clone | Checked on Linux with Python 3.13 |
+| Complete sweep with a real `llama-bench` | Checked on CPU only, using the llama.cpp source bundled with llama-cpp-python 0.3.38 and a tiny random-weight model |
+| Sweeps on a GPU with any backend, including out-of-memory failures | **Not validated** |
+| Downloading a Hugging Face model through `--model` | **Not validated** |
+
+The GPU figures under [Historical example](#historical-example) come from an earlier version and do not validate this one.
+
 ## What problem it solves
 
-llama.cpp can place some or all of a model's layers on the GPU. More offload is usually faster, but it also uses more GPU memory, and beyond some point extra layers may add little or nothing. Where that point lies depends on the model, quantization, hardware and llama.cpp build, so it has to be measured.
+llama.cpp can place some or all of a model's layers on the GPU. More offload is often faster, but it also uses more GPU memory, and beyond some point extra layers may add little or nothing. Whether and where that happens depends on the model, quantization, hardware and llama.cpp build, so it has to be measured.
 
 `llama-bench` can take the measurements. InferForge adds the sweep, validation of each result, a recommendation rule, and a JSON report that records how the numbers were obtained.
 
@@ -18,15 +32,15 @@ llama.cpp can place some or all of a model's layers on the GPU. More offload is 
 4. Reject anything unusable: a failed process, invalid JSON, a missing measurement, or a throughput that is not a positive finite number.
 5. Compare the configurations, print a summary and save a report.
 
-The sweep stops at the first failure, because the usual cause is running out of GPU memory and higher values would fail too. Earlier measurements are kept, and the report and exit code mark the sweep as partial.
+The sweep stops at the first failure, on the assumption that running out of GPU memory is a likely cause and higher values would fail too. Earlier measurements are kept, and the report and exit code mark the sweep as partial.
 
 ## Requirements
 
 - Linux
 - Python 3.10 or newer (no third-party runtime dependencies)
-- A [llama.cpp](https://github.com/ggml-org/llama.cpp) build that includes `llama-bench`, with GPU support for your hardware
+- A [llama.cpp](https://github.com/ggml-org/llama.cpp) build that includes `llama-bench`. For NGL to have any effect, it must be built with a GPU backend that supports your hardware
 
-InferForge does not contain GPU-specific code. Which GPUs work depends on the llama.cpp build.
+InferForge does not contain GPU-specific code. Whether a GPU is used, and how well, depends on the llama.cpp build, driver and hardware. With a CPU-only build the sweep still runs, but InferForge warns that NGL probably had no effect.
 
 ## Installation
 
@@ -90,11 +104,11 @@ inferforge --auto --step 5 --limit 40
 inferforge --model ./model.gguf --layers 0,10,20,30 --repeats 5
 ```
 
-## Example output
+## Historical example
 
-These numbers were measured by the maintainer on one laptop with an earlier version of InferForge that used the same `llama-bench` parameters. They are shown in the current output format and are an example, not a prediction for other systems. The percentage was computed from unrounded values.
+**Provenance:** the maintainer recorded these figures in September 2026 with an earlier version of InferForge, using the same `llama-bench` parameters (512 prompt tokens, 128 generated tokens, 3 repeats). They have not been reproduced with this version or confirmed by anyone else. The raw reports and standard deviations are not in this repository. The figures are unchanged; only the text layout follows the current version.
 
-Setup: Qwen3-1.7B `Q4_K_M`, NVIDIA T1200 Laptop GPU (4 GB), Intel Core i7-11850H, CUDA backend, llama.cpp build 10866 (`9113cc188`).
+**Recorded setup:** Qwen3-1.7B `Q4_K_M`, NVIDIA T1200 Laptop GPU (4 GB), Intel Core i7-11850H, CUDA backend, llama.cpp build 10866 (`9113cc188`).
 
 ```text
 NGL sweep summary
@@ -124,10 +138,10 @@ Threshold        : 99.00%
 Speedup          : 6.81x
 ```
 
-Two things to know when reading this:
+Two cautions when reading this. Both come from reading llama.cpp source code (the version named under Status, not build 10866), not from measurements:
 
-- **The plateau is full offload, not a hardware limit.** Qwen3-1.7B has 28 layers, and llama.cpp counts the output layer as one more, so every value from 29 up is the same configuration. The rows for 30, 35 and 40 differ only by measurement noise.
-- **NGL 0 is not a CPU-only run.** With a CUDA build, llama.cpp can still send large-batch operations to the GPU when no layers are offloaded. This affects prompt processing in particular, which is why PP barely changes across the table.
+- **The plateau probably reflects full offload, not a hardware limit.** llama.cpp caps NGL at the number of model layers plus one for the output layer. Qwen3-1.7B has 28 layers, so 30, 35 and 40 should all be the same configuration as 29.
+- **NGL 0 should not be read as a CPU-only baseline.** With a CUDA build, llama.cpp can still send large-batch operations to the GPU when no layers are offloaded. That may explain why PP changes so little across the table.
 
 ## How the recommendation works
 
@@ -141,7 +155,15 @@ recommended = lowest tested NGL where TG >= threshold * max_tg
 - Speedup is TG throughput divided by that of the lowest NGL measured. That is normally NGL 0; otherwise InferForge says so.
 - The result is a statement about the configurations you tested. It is not a universal saturation point of the hardware.
 
-InferForge prints a warning, and stores it in the report, when the sweep is incomplete, no GPU was reported, the recommendation is the highest value measured (so no plateau was seen), or run-to-run variation is larger than the threshold margin.
+InferForge prints a warning, and stores it in the report, when:
+
+- the sweep is incomplete
+- no GPU was reported
+- NGL 0 was not measured
+- only one configuration was measured
+- the recommendation is the highest value measured, so no plateau was seen
+- `--repeats 1` was used, which gives no estimate of variation
+- run-to-run variation is larger than the threshold margin
 
 ## Reports
 
@@ -166,10 +188,11 @@ Reports contain local file paths and hardware names. Check them before sharing.
 
 ## Limitations
 
+- This version has not been validated on a GPU; see [Status](#status-experimental-not-validated-on-a-gpu).
 - One workload is measured: 512 prompt tokens, 128 generated tokens, starting from an empty context, with `llama-bench` defaults for everything else. Long contexts or parallel requests can behave differently and need more memory, so a setting that fits here may not fit in your application.
 - GPU memory use is not measured.
 - InferForge cannot tell how many layers a model has, so it cannot detect that several NGL values are equivalent.
-- Results depend on temperature, power limits and background load. Configurations run one after another in ascending order, so heating up during a sweep can bias later rows. In this repository's history, two sweeps on the same machine measured 16.18 and 17.37 tok/s at NGL 0, a 7% difference. Repeat a sweep before relying on small differences.
+- Results depend on temperature, power limits and background load. Configurations run one after another in ascending order, so heating up during a sweep can bias later rows. Two historical T1200 sweeps in this repository's Git history recorded 16.18 and 17.37 tok/s at NGL 0, a 7% difference. Repeat a sweep before relying on small differences.
 - There is no timeout. Ctrl+C stops the sweep and keeps the completed measurements.
 - `llama-bench` output can change between llama.cpp versions. InferForge needs `n_prompt`, `n_gen`, `n_gpu_layers` and `avg_ts`, and reports an error if they are missing.
 
@@ -180,7 +203,7 @@ Reports contain local file paths and hardware names. Check them before sharing.
 .venv/bin/pytest
 ```
 
-The tests replace the `llama-bench` process with simulated output. They need no GPU, model or llama.cpp installation, and they do not check compatibility with a particular llama.cpp version.
+The tests replace the `llama-bench` process with simulated output. They need no GPU, model or llama.cpp installation, so passing tests say nothing about GPU behavior or compatibility with a particular llama.cpp version.
 
 ## License
 
