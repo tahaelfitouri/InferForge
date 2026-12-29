@@ -41,6 +41,16 @@ class BenchmarkError(Exception):
     """A benchmark did not produce a usable measurement."""
 
 
+def expand_path(value: str) -> Path:
+    """
+    Expand a leading ~, which the shell leaves alone in --option=~/path.
+
+    Unlike Path.expanduser(), this does not raise for an unknown user.
+    """
+
+    return Path(os.path.expanduser(value))
+
+
 def resolve_benchmark_path(explicit: str | None = None) -> Path:
     """
     Locate llama-bench: --benchmark-path, then $LLAMA_BENCH_PATH, then PATH.
@@ -67,7 +77,7 @@ def resolve_benchmark_path(explicit: str | None = None) -> Path:
 
         return Path(found).absolute()
 
-    path = Path(value).expanduser().absolute()
+    path = expand_path(value).absolute()
 
     if not path.exists():
         raise ConfigError(f"{source}: no such file: {path}")
@@ -94,7 +104,7 @@ def model_arguments(model: str) -> list[str]:
         # llama-bench would treat this as a list of several models.
         raise ConfigError(f"--model cannot contain a comma: {model}")
 
-    path = Path(model).expanduser()
+    path = expand_path(model)
 
     if path.is_file():
         return ["-m", str(path)]
@@ -127,6 +137,17 @@ def build_command(
     ]
 
 
+def parse_finite_float(text: str) -> float:
+    """Reject NaN, Infinity and 1e999, which json.loads() accepts by default."""
+
+    value = float(text)
+
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is not a finite number")
+
+    return value
+
+
 def run_benchmark(command: list[str]) -> list[dict]:
     """Run one llama-bench command and return its JSON rows."""
 
@@ -153,8 +174,12 @@ def run_benchmark(command: list[str]) -> list[dict]:
         )
 
     try:
-        rows = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
+        rows = json.loads(
+            result.stdout,
+            parse_float=parse_finite_float,
+            parse_constant=parse_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
         raise BenchmarkError(f"{BENCH_NAME} returned invalid JSON: {exc}") from exc
 
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
@@ -163,16 +188,21 @@ def run_benchmark(command: list[str]) -> list[dict]:
     return rows
 
 
-def read_throughput(row: dict, label: str) -> float:
-    value = row.get("avg_ts")
+def read_throughput(
+    row: dict, field: str, label: str, *, allow_zero: bool = False
+) -> float:
+    """Return a tokens-per-second field of a row, or fail if it is unusable."""
 
+    value = row.get(field)
+
+    # NaN fails the range check, as do integers too large for a float.
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
+        or not 0 <= value <= sys.float_info.max
+        or (value == 0 and not allow_zero)
     ):
-        raise BenchmarkError(f"invalid {label} throughput (avg_ts={value!r})")
+        raise BenchmarkError(f"invalid {label} throughput ({field}={value!r})")
 
     return value
 
@@ -180,15 +210,23 @@ def read_throughput(row: dict, label: str) -> float:
 def summarize_run(gpu_layers: int, rows: list[dict]) -> dict:
     """Extract the prompt-only and generation-only measurements of one run."""
 
-    def find(measured: str, other: str, label: str) -> dict:
-        for row in rows:
-            if row.get(measured) and not row.get(other):
-                return row
+    def find(n_prompt: int, n_gen: int, label: str) -> dict:
+        matches = [
+            row
+            for row in rows
+            if row.get("n_prompt") == n_prompt and row.get("n_gen") == n_gen
+        ]
 
-        raise BenchmarkError(f"no {label} measurement in {BENCH_NAME} output")
+        if len(matches) != 1:
+            raise BenchmarkError(
+                f"expected one {label} result (n_prompt={n_prompt}, "
+                f"n_gen={n_gen}) in {BENCH_NAME} output, found {len(matches)}"
+            )
 
-    prompt = find("n_prompt", "n_gen", "prompt-processing")
-    generation = find("n_gen", "n_prompt", "token-generation")
+        return matches[0]
+
+    prompt = find(PROMPT_TOKENS, 0, "prompt-processing")
+    generation = find(0, GENERATION_TOKENS, "token-generation")
 
     for row in (prompt, generation):
         if row.get("n_gpu_layers") != gpu_layers:
@@ -197,12 +235,17 @@ def summarize_run(gpu_layers: int, rows: list[dict]) -> dict:
                 f"{row.get('n_gpu_layers')!r}, expected {gpu_layers}"
             )
 
+    # llama-bench always prints stddev_ts. It is 0 when there is one repeat.
     return {
         "gpu_layers": gpu_layers,
-        "prompt_tps": read_throughput(prompt, "prompt-processing"),
-        "prompt_tps_stddev": prompt.get("stddev_ts"),
-        "generation_tps": read_throughput(generation, "token-generation"),
-        "generation_tps_stddev": generation.get("stddev_ts"),
+        "prompt_tps": read_throughput(prompt, "avg_ts", "prompt-processing"),
+        "prompt_tps_stddev": read_throughput(
+            prompt, "stddev_ts", "prompt-processing", allow_zero=True
+        ),
+        "generation_tps": read_throughput(generation, "avg_ts", "token-generation"),
+        "generation_tps_stddev": read_throughput(
+            generation, "stddev_ts", "token-generation", allow_zero=True
+        ),
         "backend": generation.get("backends"),
         "gpu": generation.get("gpu_info"),
         "cpu": generation.get("cpu_info"),
@@ -349,8 +392,7 @@ def collect_warnings(
 
     fastest = max(results, key=lambda r: r["generation_tps"])
     variation = max(
-        (r["generation_tps_stddev"] or 0) / r["generation_tps"]
-        for r in (recommended, fastest)
+        r["generation_tps_stddev"] / r["generation_tps"] for r in (recommended, fastest)
     )
 
     if variation > 1 - threshold:
@@ -412,12 +454,19 @@ def save_report(report: dict, output_dir: Path) -> Path:
 
     while True:
         try:
-            with path.open("x", encoding="utf-8") as file:
-                file.write(content)
-            return path
+            path.touch(exist_ok=False)
+            break
         except FileExistsError:
             attempt += 1
             path = output_dir / f"{stem}-{attempt}.json"
+
+    try:
+        path.write_text(content, encoding="utf-8")
+    except OSError:
+        path.unlink()  # A truncated report would look like a complete one.
+        raise
+
+    return path
 
 
 def prepare_output_dir(output_dir: Path) -> None:
@@ -567,7 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir",
-        type=Path,
+        type=expand_path,
         default=DEFAULT_OUTPUT_DIR,
         help="directory for JSON reports (default: ./%(default)s)",
     )
@@ -616,7 +665,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.dry_run:
             prepare_output_dir(args.output_dir)
-    except ConfigError as exc:
+    except (ConfigError, OSError) as exc:
+        # Before Python 3.14, Path.exists() and Path.is_file() raise OSError
+        # when a path cannot be checked, for example without permission.
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -641,14 +692,6 @@ def main(argv: list[str] | None = None) -> int:
     recommended = find_recommended_result(sweep["results"], args.threshold)
     warnings = collect_warnings(sweep, recommended, args.threshold, args.repeats)
 
-    print_summary(sweep["results"])
-    print_recommended_result(recommended)
-
-    if warnings:
-        print()
-        for warning in warnings:
-            print(f"warning: {warning}", flush=True)
-
     report = build_report(
         sweep,
         recommended,
@@ -659,10 +702,24 @@ def main(argv: list[str] | None = None) -> int:
         repeats=args.repeats,
     )
 
+    # Save before printing, so that a closed pipe cannot lose the results.
+    save_error = None
+
     try:
         output_path = save_report(report, args.output_dir)
     except OSError as exc:
-        print(f"error: could not save results: {exc}", file=sys.stderr)
+        save_error = exc
+
+    print_summary(sweep["results"])
+    print_recommended_result(recommended)
+
+    if warnings:
+        print()
+        for warning in warnings:
+            print(f"warning: {warning}", flush=True)
+
+    if save_error:
+        print(f"error: could not save results: {save_error}", file=sys.stderr)
         return EXIT_FAILURE
 
     print(f"\nSaved results to {output_path}")

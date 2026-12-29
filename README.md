@@ -2,7 +2,7 @@
 
 InferForge runs llama.cpp's `llama-bench` at a series of GPU-layer offload settings (`-ngl`, "NGL" below) and reports the lowest one that comes within a chosen fraction of the best generation speed it measured. It is a single Python module with no runtime dependencies, and it writes a JSON report detailed enough to check the result or repeat the sweep.
 
-> **Validation status:** the current version has not been run on a real GPU, including the maintainer's NVIDIA T1200. Its automated tests use simulated `llama-bench` output, and the only sweep against a real `llama-bench` was CPU-only. [Validation status](#validation-status) has the details.
+> **Validation status:** the current version has not been run on a real GPU, including the maintainer's NVIDIA T1200. Its automated tests use simulated `llama-bench` output, and sweeps with a real `llama-bench` have only run on a CPU. [Validation status](#validation-status) has the details.
 
 ## Why measure it
 
@@ -19,11 +19,14 @@ That return is also hard to estimate from a few points. Generation time per toke
 
 ## How it works
 
-A sweep goes through the NGL values in ascending order. For each one, InferForge runs a command of this form:
+A sweep goes through the NGL values in ascending order. For each one, InferForge runs one of these commands. The first is for a local GGUF file, the second for a Hugging Face reference:
 
 ```text
-llama-bench -hf <model> -ngl <N> -p 512 -n 128 -r 3 -o json
+llama-bench -m <file.gguf> -ngl <N> -p 512 -n 128 -r 3 -o json
+llama-bench -hf <user>/<repo>[:quant] -ngl <N> -p 512 -n 128 -r 3 -o json
 ```
+
+[Choosing a model](#choosing-a-model) describes how the value of `--model` decides between them.
 
 `llama-bench` runs two separate tests and InferForge keeps them apart:
 
@@ -34,7 +37,7 @@ Each figure is the average over the repeats, three by default. The recommendatio
 
 ### Validation and failures
 
-A setting counts as measured only if the process exits successfully, prints valid JSON, contains both a PP and a TG result for the requested NGL, and reports a positive, finite throughput for each. Anything else is a failure, never a zero or a gap in the table.
+A setting counts as measured only if the process exits successfully and prints valid JSON with exactly one PP and one TG result for the requested NGL and token counts. Each result needs a positive, finite average and a finite standard deviation of zero or more. Anything else is a failure, never a zero or a gap in the table.
 
 The sweep stops at the first failure. This assumes the likely cause is running out of GPU memory, in which case higher values would fail too. Settings measured before the failure are kept. If there are any, InferForge still makes a recommendation, records the error and the unmeasured values in the report, and exits with code 3. Pressing Ctrl+C is handled the same way.
 
@@ -118,7 +121,7 @@ A Hugging Face reference, in the form `<user>/<repo>[:quant]`:
 inferforge --auto --model ggml-org/Qwen3-1.7B-GGUF:Q4_K_M
 ```
 
-That second model is also the default. An existing file is passed to `llama-bench` with `-m`. A missing path ending in `.gguf` is an error, and any other value is passed with `-hf`. `llama-bench` does the downloading; InferForge captures its output, so a first run can look idle while a large model is fetched.
+That second model is also the default. An existing file is passed to `llama-bench` with `-m`. A missing path ending in `.gguf` is an error, and any other value is passed with `-hf`, which [older builds do not support](#llamacpp-compatibility). `llama-bench` does the downloading; InferForge captures its output, so a first run can look idle while a large model is fetched.
 
 ## Configuration reference
 
@@ -170,7 +173,7 @@ InferForge prints a warning, and saves it in the report, when the recommendation
 | NGL 0 was not measured | Speedup is relative to a different baseline. |
 | Only one setting was measured | There is nothing to compare it with. |
 | The highest measured NGL was recommended | No plateau was seen, so higher values may be faster. |
-| `--repeats 1` was used | One sample gives no estimate of variation. |
+| `--repeats 1` was used | One sample gives no estimate of variation. `llama-bench` reports its standard deviation as 0. |
 | Variation is larger than the threshold margin | Another sweep could give a different answer. This compares the relative standard deviation of the recommended and fastest settings with `1 - threshold`. |
 
 Warnings do not change the exit code.
@@ -250,8 +253,8 @@ The measurements show TG levelling off somewhere above NGL 25 and no later than 
 | Area | Checked for the current version |
 | --- | --- |
 | Arguments, parsing, recommendation, warnings, reports | Yes, by automated tests with simulated `llama-bench` output |
-| Installation from a clean clone | Yes, on Linux with Python 3.13 |
-| Sweep with a real `llama-bench` | CPU only, with a tiny random-weight model and the llama.cpp source bundled in llama-cpp-python 0.3.38 |
+| Installation from a clean clone | Yes, on Linux with Python 3.10 to 3.15 |
+| Sweep with a real `llama-bench` | Only on a CPU, with a tiny random-weight model: CPU builds of the llama.cpp source bundled in llama-cpp-python 0.3.4 and 0.3.38, and a Vulkan build of the latter on Mesa's software device |
 | Sweep on a GPU, with any backend | **No** |
 | Running out of GPU memory during a sweep | **No** |
 | Downloading a model from Hugging Face | **No** |
@@ -270,20 +273,26 @@ Throughput shifts with temperature, power limits and background load. Two T1200 
 
 ### llama.cpp compatibility
 
-No minimum llama.cpp version has been established. InferForge depends on the `llama-bench` options shown under [How it works](#how-it-works) and on four fields in its JSON output: `n_prompt`, `n_gen`, `n_gpu_layers` and `avg_ts`. If a llama.cpp release removes or renames any of these, the sweep fails with an error. Other fields are optional and are stored as `null` when missing.
+InferForge depends on the `llama-bench` options shown under [How it works](#how-it-works) and on five fields in its JSON output: `n_prompt`, `n_gen`, `n_gpu_layers`, `avg_ts` and `stddev_ts`. If a llama.cpp release removes or renames any of these, the sweep fails with an error. Other fields are optional and are stored as `null` when missing.
+
+The `llama-bench` source was checked in 21 llama-cpp-python releases between 0.1.80 (August 2023) and 0.3.38 (November 2026). All of them always print these fields and accept these options, except for `-hf`, which is missing up to 0.3.16 (August 2025) and present from 0.3.17 (March 2026). With an older build, use a local file. Only the builds listed under [Validation status](#validation-status) were actually run.
 
 InferForge sets no timeout, so a `llama-bench` process that hangs has to be stopped with Ctrl+C.
 
 ## Development
 
-Install the package in editable mode with pytest, then run the tests:
+Install the package in editable mode with its development tools, then run the tests and Ruff:
 
 ```bash
 pip install -e ".[dev]"
 pytest
+ruff check .
+ruff format --check .
 ```
 
-The tests replace the `llama-bench` process with prepared output, so they need no GPU, model or llama.cpp build. They cover argument handling, executable discovery, process and JSON failures, unusable throughput, threshold boundaries, partial sweeps, warnings and report writing.
+GitHub Actions runs the same checks for pull requests and for pushes to `main`, with the tests on Python 3.10 to 3.15.
+
+The tests replace the `llama-bench` process with prepared output or, in one case, with a small script, so they need no GPU, model or llama.cpp build. They cover argument handling, executable discovery, process and JSON failures, unusable measurements, threshold boundaries, partial sweeps, warnings and report writing.
 
 They do not show that InferForge works with a particular llama.cpp version, that any GPU backend behaves as expected, or that measured throughput is accurate. Those need a real `llama-bench` and the hardware in question.
 

@@ -12,7 +12,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+# Ruff is pinned because its default rules change between releases.
+dev = ["pytest", "ruff==0.17.8"]
 
 [project.scripts]
 inferforge = "inferforge.runner:main"

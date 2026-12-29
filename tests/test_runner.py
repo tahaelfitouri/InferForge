@@ -1,8 +1,12 @@
-"""Tests replace subprocess.run, so no GPU, model or llama.cpp is needed."""
+"""
+Tests for the runner. None of them needs a GPU, a model or llama.cpp: they
+replace subprocess.run, except for one that starts a stand-in script.
+"""
 
 import json
 import math
 import re
+import resource
 import subprocess
 from types import SimpleNamespace
 
@@ -21,7 +25,7 @@ def make_rows(ngl, prompt=100.0, generation=10.0, **overrides):
         "backends": "TestBackend",
         "model_type": "test model",
         "n_gpu_layers": ngl,
-        "stddev_ts": 0.0,
+        "stddev_ts": 0.01,
         **overrides,
     }
     return [
@@ -78,7 +82,11 @@ def run_main(bench, *args):
 
 
 def saved_reports(directory):
-    return [json.loads(p.read_text()) for p in sorted(directory.glob("*.json"))]
+    """Parse strictly: by default, json.loads() accepts NaN and Infinity."""
+    return [
+        json.loads(path.read_text(), parse_constant=pytest.fail)
+        for path in sorted(directory.glob("*.json"))
+    ]
 
 
 # --- Arguments ---------------------------------------------------------------
@@ -179,6 +187,18 @@ def test_directory_and_non_executable_are_rejected(tmp_path):
         runner.resolve_benchmark_path(str(plain))
 
 
+@pytest.mark.parametrize("option", ["--benchmark-path", "--model"])
+@pytest.mark.parametrize(
+    "path",
+    ["~no-such-user/a.gguf", pytest.param("a" * 300 + ".gguf", id="long-name")],
+)
+def test_path_that_cannot_be_checked(bench, fake_run, capsys, option, path):
+    """pathlib raises for an unknown user and, before 3.14, for a long name."""
+    assert run_main(bench, option, path) == runner.EXIT_USAGE
+    assert capsys.readouterr().err.startswith("error: ")
+    assert fake_run.calls == []
+
+
 def test_missing_executable_exits_before_running(tmp_path, fake_run, capsys):
     assert run_main(tmp_path / "missing") == runner.EXIT_USAGE
     assert "no such file" in capsys.readouterr().err
@@ -214,6 +234,13 @@ def test_invalid_model_is_rejected(bench, fake_run, model):
         (completed(stdout=""), "invalid JSON"),
         (completed(stdout="{}"), "not a list"),
         (completed(stdout="[1]"), "not a list"),
+        # Accepted by json.loads(), but the saved report would not be JSON.
+        (completed(stdout='[{"samples_ts": [NaN]}]'), "invalid JSON.*NaN"),
+        (completed(stdout='[{"samples_ts": [-Infinity]}]'), "invalid JSON.*Inf"),
+        (completed(stdout='[{"samples_ts": [1e999]}]'), "invalid JSON.*1e999"),
+        # Beyond Python's limits on integer length and on nesting.
+        (completed(stdout="[" + "9" * 5000 + "]"), "invalid JSON"),
+        (completed(stdout="[" * 100_000), "invalid JSON"),
     ],
 )
 def test_run_benchmark_failures(fake_run, outcome, message):
@@ -222,25 +249,57 @@ def test_run_benchmark_failures(fake_run, outcome, message):
         runner.run_benchmark(["llama-bench", "-ngl", "0"])
 
 
-def test_summarize_keeps_prompt_and_generation_apart():
+def test_summarize_selects_the_requested_tests():
+    """A wrapper script may add options that make llama-bench run more tests."""
     combined = {"n_prompt": 512, "n_gen": 128, "avg_ts": 999.0, "n_gpu_layers": 5}
-    summary = runner.summarize_run(5, [combined, *make_rows(5, 200.0, 20.0)])
+    shorter = {**combined, "n_prompt": 32, "n_gen": 0}
+    prompt, generation = make_rows(5, 200.0, 20.0)
+    prompt["stddev_ts"], generation["stddev_ts"] = 1.5, 0
+
+    summary = runner.summarize_run(5, [combined, shorter, prompt, generation])
+
     assert summary["prompt_tps"] == 200.0
+    assert summary["prompt_tps_stddev"] == 1.5
     assert summary["generation_tps"] == 20.0
+    assert summary["generation_tps_stddev"] == 0
 
 
-@pytest.mark.parametrize("keep, missing", [(0, "token-generation"), (1, "prompt")])
-def test_missing_measurement(keep, missing):
-    with pytest.raises(runner.BenchmarkError, match=f"no {missing}"):
-        runner.summarize_run(0, [make_rows(0)[keep]])
+@pytest.mark.parametrize("index, kind", [(0, "prompt"), (1, "token-generation")])
+def test_exactly_one_result_of_each_kind_is_required(index, kind):
+    missing, wrong_length, repeated = make_rows(0), make_rows(0), make_rows(0)
+    del missing[index]
+    wrong_length[index]["n_gen" if index else "n_prompt"] = 16
+    repeated.append(repeated[index])
+
+    for rows, found in ((missing, 0), (wrong_length, 0), (repeated, 2)):
+        with pytest.raises(runner.BenchmarkError, match=f"one {kind}.*found {found}"):
+            runner.summarize_run(0, rows)
 
 
-@pytest.mark.parametrize("value", [0, 0.0, -1.0, None, "12", True, math.nan, math.inf])
 @pytest.mark.parametrize("index", [0, 1])
-def test_unusable_throughput(index, value):
+@pytest.mark.parametrize(
+    "field, value",
+    [("avg_ts", 0), ("avg_ts", 0.0)]
+    + [
+        (field, value)
+        for field in ("avg_ts", "stddev_ts")
+        for value in (-1.0, None, "12", True, [], math.nan, math.inf, 10**400)
+    ],
+    ids=lambda value: str(value)[:10],
+)
+def test_unusable_measurement(index, field, value):
     rows = make_rows(0)
-    rows[index]["avg_ts"] = value
-    with pytest.raises(runner.BenchmarkError, match="throughput"):
+    rows[index][field] = value
+    with pytest.raises(runner.BenchmarkError, match=rf"throughput \({field}="):
+        runner.summarize_run(0, rows)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("field", ["avg_ts", "stddev_ts"])
+def test_missing_measurement_field(index, field):
+    rows = make_rows(0)
+    del rows[index][field]
+    with pytest.raises(runner.BenchmarkError, match=f"{field}=None"):
         runner.summarize_run(0, rows)
 
 
@@ -333,6 +392,8 @@ def test_layers_are_sorted_and_deduplicated(bench, fake_run, tmp_path):
         completed(1, stderr="out of memory"),
         completed(stdout="oops"),
         make_rows(5, generation=0),
+        make_rows(5, stddev_ts="0.1"),
+        make_rows(5, stddev_ts=math.nan),
         KeyboardInterrupt(),
     ],
 )
@@ -349,6 +410,26 @@ def test_partial_sweep_is_saved_and_flagged(bench, fake_run, tmp_path, failure):
     assert "Incomplete sweep" in report["warnings"][0]
 
 
+def test_sweep_with_a_real_process(bench, tmp_path):
+    """Nothing is replaced here: the script succeeds at NGL 0 and then fails."""
+    (tmp_path / "rows.json").write_text(json.dumps(make_rows(0)))
+    bench.write_text(
+        "#!/bin/sh\n"
+        '[ "$3 $4" = "-ngl 0" ] && exec cat rows.json\n'
+        "printf 'out of memory \\377' >&2\n"  # \377 is not valid UTF-8.
+        "exit 1\n"
+    )
+
+    assert run_main(bench, "--layers", "0,5") == runner.EXIT_PARTIAL
+
+    [report] = saved_reports(tmp_path / "results")
+    assert report["runs"][0]["rows"] == make_rows(0)
+    assert report["failure"] == {
+        "gpu_layers": 5,
+        "error": "llama-bench failed (exit code 1):\nout of memory \ufffd",
+    }
+
+
 def test_no_successful_run_saves_nothing(bench, fake_run, tmp_path, capsys):
     fake_run.outcomes[0] = completed(1, stderr="failed to load model")
     assert run_main(bench) == runner.EXIT_FAILURE
@@ -362,9 +443,25 @@ def test_no_successful_run_saves_nothing(bench, fake_run, tmp_path, capsys):
         (["--layers", "5,10"], {5: 10.0, 10: 10.0}, "relative to NGL=5"),
         (["--layers", "0,5"], {0: 10.0, 5: 20.0}, "no plateau"),
         (["--layers", "0"], {0: 10.0}, "Only one configuration"),
-        (["--layers", "0", "--repeats", "1"], {0: 10.0}, "single repeat"),
+        # With one repeat, llama-bench reports a standard deviation of 0.
+        (
+            ["--layers", "0", "--repeats", "1"],
+            {0: make_rows(0, stddev_ts=0)},
+            "single repeat",
+        ),
         (["--layers", "0"], {0: make_rows(0, gpu_info="")}, "no GPU device"),
         (["--layers", "0"], {0: make_rows(0, stddev_ts=0.5)}, "5.0%.*1.0%"),
+        # NGL 0 is recommended and NGL 5 is fastest. The noisier one counts.
+        (
+            ["--layers", "0,5"],
+            {0: make_rows(0, generation=99.5, stddev_ts=1.99), 5: 100.0},
+            "2.0%.*1.0%",
+        ),
+        (
+            ["--layers", "0,5"],
+            {0: 99.5, 5: make_rows(5, generation=100.0, stddev_ts=2)},
+            "2.0%.*1.0%",
+        ),
     ],
 )
 def test_warnings(bench, fake_run, capsys, args, outcomes, message):
@@ -394,6 +491,25 @@ def test_reports_are_never_overwritten(tmp_path):
     assert [json.loads(p.read_text()) for p in paths] == reports
 
 
+def test_failed_write_leaves_no_truncated_report(tmp_path):
+    """A file size limit makes the write fail part-way, as a full disk would."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10, hard))
+    try:
+        with pytest.raises(OSError):
+            runner.save_report({"timestamp_utc": "20260101T000000Z"}, tmp_path)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_output_dir_expands_home(bench, fake_run, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    fake_run.outcomes[0] = 10.0
+    run_main(bench, "--layers", "0", "--output-dir=~/reports")
+    assert len(saved_reports(tmp_path / "home" / "reports")) == 1
+
+
 def test_unusable_output_dir_fails_before_the_sweep(bench, fake_run, tmp_path):
     (tmp_path / "file").write_text("")
     assert run_main(bench, "--output-dir", "file") == runner.EXIT_USAGE
@@ -411,3 +527,15 @@ def test_save_failure_is_reported(bench, fake_run, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "NGL sweep summary" in captured.out
     assert "No space left" in captured.err
+
+
+def test_report_is_saved_before_printing(bench, fake_run, tmp_path, monkeypatch):
+    fake_run.outcomes[0] = 10.0
+
+    def closed_pipe(*args):
+        raise BrokenPipeError
+
+    monkeypatch.setattr(runner, "print_summary", closed_pipe)
+    with pytest.raises(BrokenPipeError):
+        run_main(bench, "--layers", "0")
+    assert len(saved_reports(tmp_path / "results")) == 1
