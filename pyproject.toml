@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inferforge"
+version = "0.1.0"
+description = "Benchmark llama.cpp GPU-layer offload settings and recommend an efficient one"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+inferforge = "inferforge.runner:main"
+
+[tool.setuptools]
+packages = ["inferforge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
