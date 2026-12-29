@@ -135,4 +135,4 @@ Current development is centered around improving automatic configuration discove
 
 ## License
 
-No license has been selected yet.
+InferForge is released under the [MIT License](LICENSE).
