@@ -310,7 +310,7 @@ The measurements show TG levelling off somewhere above NGL 25 and no later than 
 | Arguments, parsing, recommendation, warnings, reports | Yes, by automated tests with simulated `llama-bench` output |
 | Installation from a clean clone | Yes, on Linux with Python 3.10 to 3.15 |
 | Sweep with a real `llama-bench` on a CPU | Yes, with a tiny random-weight model: CPU builds of the llama.cpp source bundled in llama-cpp-python 0.3.4 and 0.3.38, and a Vulkan build of the latter on Mesa's software device |
-| Sweep on a GPU | One complete sweep: [NVIDIA T1200 with CUDA](#hardware-validation), llama.cpp commit `7bbd213` |
+| Sweep on a GPU | **Not confirmed for this version.** One complete sweep was run on an [NVIDIA T1200 with CUDA](#hardware-validation) and llama.cpp commit `7bbd213`, but the exact InferForge commit used was not recorded |
 | Other GPUs and GPU backends | **No** |
 | Number of layers actually offloaded | **No**, only that `llama-bench` reports the requested NGL |
 | Running out of GPU memory during a sweep | **No** |
